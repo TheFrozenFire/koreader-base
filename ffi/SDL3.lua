@@ -108,6 +108,11 @@ function S.open(w, h, x, y)
     print(string.format("Started SDL in %s using %s video driver", ffi.string(SDL.SDL_GetBasePath()), ffi.string(SDL.SDL_GetCurrentVideoDriver())))
 
     local full_screen = os.getenv("SDL_FULLSCREEN")
+    local emulate_w = tonumber(os.getenv("EMULATE_READER_W"))
+    local emulate_h = tonumber(os.getenv("EMULATE_READER_H"))
+    -- A requested device size is the framebuffer, not a suggestion. Tiling
+    -- window managers will resize the window; we letterbox into that.
+    S.fixed_geometry = emulate_w ~= nil and emulate_h ~= nil and not full_screen
     if full_screen then
         local mode = SDL.SDL_GetCurrentDisplayMode(SDL.SDL_GetPrimaryDisplay())
         if mode == nil then
@@ -115,8 +120,8 @@ function S.open(w, h, x, y)
         end
         S.win_w, S.win_h = mode.w, mode.h
     else
-        S.win_w = tonumber(os.getenv("EMULATE_READER_W")) or w or 600
-        S.win_h = tonumber(os.getenv("EMULATE_READER_H")) or h or 800
+        S.win_w = emulate_w or w or 600
+        S.win_h = emulate_h or h or 800
     end
 
     -- Allow clicks that focus the window to pass through as input events (macOS).
@@ -147,19 +152,28 @@ function S.open(w, h, x, y)
     S:stopTextInput()
 
     S.renderer = SDL.SDL_CreateRenderer(S.screen, nil)
-    local output_w = ffi.new("int[1]", 0)
-    local output_h = ffi.new("int[1]", 0)
-    if SDL.SDL_GetCurrentRenderOutputSize(S.renderer, output_w, output_h) and tonumber(output_w[0]) ~= w then
-        -- This is a workaround to obtain a simulacrum of real pixels in scenarios that marketing likes to refer to as "HiDPI".
-        -- The utterly deranged idea is to render things at 2x or 3x, so it can subsequently be scaled down in order to assure everything will always be at least a little bit blurry unless you happen to use exactly 2x or 3x, instead of the traditional methods of just rendering at the desired DPI that have worked perfectly fine in Windows and X11 for decades.
-        -- Contrary to claims by the blind that macOS is sharp, it's not.
-        -- Wayland is a bad derivative of macOS. Everything macOS does wrong it does worse.
-        -- tl;dr Use Windows or X11 if you value your eyes and sanity. Or *gulp* Android. And Sailfish of course.
-        S.w = tonumber(output_w[0])
-        S.h = tonumber(output_h[0])
-    else
+    if S.fixed_geometry then
         S.w = S.win_w
         S.h = S.win_h
+        -- SDL_LOGICAL_PRESENTATION_LETTERBOX == 2
+        if not SDL.SDL_SetRenderLogicalPresentation(S.renderer, S.w, S.h, 2) then
+            error("SDL_SetRenderLogicalPresentation: " .. ffi.string(SDL.SDL_GetError()))
+        end
+    else
+        local output_w = ffi.new("int[1]", 0)
+        local output_h = ffi.new("int[1]", 0)
+        if SDL.SDL_GetCurrentRenderOutputSize(S.renderer, output_w, output_h) and tonumber(output_w[0]) ~= w then
+            -- This is a workaround to obtain a simulacrum of real pixels in scenarios that marketing likes to refer to as "HiDPI".
+            -- The utterly deranged idea is to render things at 2x or 3x, so it can subsequently be scaled down in order to assure everything will always be at least a little bit blurry unless you happen to use exactly 2x or 3x, instead of the traditional methods of just rendering at the desired DPI that have worked perfectly fine in Windows and X11 for decades.
+            -- Contrary to claims by the blind that macOS is sharp, it's not.
+            -- Wayland is a bad derivative of macOS. Everything macOS does wrong it does worse.
+            -- tl;dr Use Windows or X11 if you value your eyes and sanity. Or *gulp* Android. And Sailfish of course.
+            S.w = tonumber(output_w[0])
+            S.h = tonumber(output_h[0])
+        else
+            S.w = S.win_w
+            S.h = S.win_h
+        end
     end
     S.texture = S.createTexture()
 end
@@ -531,9 +545,25 @@ function S.waitForEvent(sec, usec)
         return false, C.ETIME
     end
 
-    -- Used to scale coordinates of pointer events if ouput scaling is used
-    local scale_x = S.w / S.win_w
-    local scale_y = S.h / S.win_h
+    -- Used to scale coordinates of pointer events if output scaling is used.
+    -- Fixed device geometry letterboxes into the window, so window pixels are
+    -- not the framebuffer. SDL maps them back when logical presentation is on.
+    local dev_x = ffi.new("float[1]")
+    local dev_y = ffi.new("float[1]")
+    local win_w = ffi.new("int[1]")
+    local win_h = ffi.new("int[1]")
+    local function mapPointer(x, y)
+        if S.fixed_geometry and SDL.SDL_RenderCoordinatesFromWindow(S.renderer, x, y, dev_x, dev_y) then
+            return tonumber(dev_x[0]), tonumber(dev_y[0])
+        end
+        return x * (S.w / S.win_w), y * (S.h / S.win_h)
+    end
+    local function mapNorm(nx, ny)
+        if S.fixed_geometry and SDL.SDL_GetWindowSize(S.screen, win_w, win_h) then
+            return mapPointer(nx * tonumber(win_w[0]), ny * tonumber(win_h[0]))
+        end
+        return nx * S.w, ny * S.h
+    end
 
     -- if we got an event, examine it here and generate events for koreader
     if event.type == SDL.SDL_EVENT_KEY_DOWN then
@@ -550,8 +580,7 @@ function S.waitForEvent(sec, usec)
         local pen_id = tonumber(event.ptouch.which)
         local pen_state = bit.bor(tonumber(event.ptouch.pen_state) or 0, event.ptouch.down and SDL_PEN_INPUT_DOWN or 0)
         local tool = getPenTool(event.ptouch.eraser, pen_state)
-        local x = event.ptouch.x * scale_x
-        local y = event.ptouch.y * scale_y
+        local x, y = mapPointer(event.ptouch.x, event.ptouch.y)
         suppressMousePointersAfterPenEvent()
         syncPenButtons(pen_state)
         updatePenContact(pen_id, pen_state, tool, x, y)
@@ -559,8 +588,7 @@ function S.waitForEvent(sec, usec)
         local pen_id = tonumber(event.ptouch.which)
         local pen_state = tonumber(event.ptouch.pen_state) or 0
         local tool = getPenTool(event.ptouch.eraser, pen_state)
-        local x = event.ptouch.x * scale_x
-        local y = event.ptouch.y * scale_y
+        local x, y = mapPointer(event.ptouch.x, event.ptouch.y)
         suppressMousePointersAfterPenEvent()
         syncPenButtons(pen_state)
         endPenContact(pen_id, tool, x, y)
@@ -571,21 +599,20 @@ function S.waitForEvent(sec, usec)
         local tool = getPenTool(false, pen_state)
         suppressMousePointersAfterPenEvent()
         syncPenButtons(pen_state)
-        updatePenContact(pen_id, pen_state, tool, event.pmotion.x * scale_x, event.pmotion.y * scale_y)
+        updatePenContact(pen_id, pen_state, tool, mapPointer(event.pmotion.x, event.pmotion.y))
     elseif event.type == SDL.SDL_EVENT_PEN_AXIS then
         local pen_id = tonumber(event.paxis.which)
         local pen_state = tonumber(event.paxis.pen_state) or 0
         local tool = getPenTool(false, pen_state)
         suppressMousePointersAfterPenEvent()
         syncPenButtons(pen_state)
-        updatePenContact(pen_id, pen_state, tool, event.paxis.x * scale_x, event.paxis.y * scale_y)
+        updatePenContact(pen_id, pen_state, tool, mapPointer(event.paxis.x, event.paxis.y))
     elseif event.type == SDL.SDL_EVENT_PEN_BUTTON_DOWN
         or event.type == SDL.SDL_EVENT_PEN_BUTTON_UP then
         local pen_id = tonumber(event.pbutton.which)
         local pen_state = tonumber(event.pbutton.pen_state) or 0
         local tool = getPenTool(false, pen_state)
-        local x = event.pbutton.x * scale_x
-        local y = event.pbutton.y * scale_y
+        local x, y = mapPointer(event.pbutton.x, event.pbutton.y)
         local button_code
         suppressMousePointersAfterPenEvent()
         if event.pbutton.button == 1 then
@@ -607,19 +634,17 @@ function S.waitForEvent(sec, usec)
 
         if is_finger then
             slot = getFingerSlot(event)
-            genTouchMoveEvent(event, slot, event.tfinger.x * S.w, event.tfinger.y * S.h)
+            genTouchMoveEvent(event, slot, mapNorm(event.tfinger.x, event.tfinger.y))
         else
             if pointers[0] and pointers[0].down then
                 slot = 0 -- left mouse button down
-                local x = event.motion.x * scale_x
-                local y = event.motion.y * scale_y
+                local x, y = mapPointer(event.motion.x, event.motion.y)
                 setPointerDownState(slot, true, x, y)
                 genTouchMoveEvent(event, slot, x, y)
             end
             if pointers[1] and pointers[1].down then
                 slot = 1 -- right mouse button down
-                local x = event.motion.x * scale_x
-                local y = event.motion.y * scale_y
+                local x, y = mapPointer(event.motion.x, event.motion.y)
                 setPointerDownState(slot, true, x, y)
                 genTouchMoveEvent(event, slot, x, y)
             end
@@ -639,8 +664,12 @@ function S.waitForEvent(sec, usec)
             return false, C.EINTR
         end
 
-        local x = is_finger and event.tfinger.x * S.w or event.button.x * scale_x
-        local y = is_finger and event.tfinger.y * S.h or event.button.y * scale_y
+        local x, y
+        if is_finger then
+            x, y = mapNorm(event.tfinger.x, event.tfinger.y)
+        else
+            x, y = mapPointer(event.button.x, event.button.y)
+        end
         genTouchUpEvent(event, slot, x, y)
         if is_finger then
             finger_pointers[tonumber(event.tfinger.fingerID)] = nil
@@ -664,8 +693,12 @@ function S.waitForEvent(sec, usec)
         else -- SDL_BUTTON_LEFT
             slot = 0
         end
-        local x = is_finger and event.tfinger.x * S.w or event.button.x * scale_x
-        local y = is_finger and event.tfinger.y * S.h or event.button.y * scale_y
+        local x, y
+        if is_finger then
+            x, y = mapNorm(event.tfinger.x, event.tfinger.y)
+        else
+            x, y = mapPointer(event.button.x, event.button.y)
+        end
         if not is_finger then
             setPointerDownState(slot, true, x, y)
         end
